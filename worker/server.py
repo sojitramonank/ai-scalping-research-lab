@@ -34,28 +34,58 @@ def collect(c):
         if i: time.sleep(2)
         a=request(BASE+'/api/v3/ticker/bookTicker?symbol='+sym); qs.append(Quote(int(time.time()*1000),float(a['bidPrice']),float(a['askPrice'])))
     return qs,'Binance top-of-book REST snapshots; captured then replayed (not continuous forward trading)'
+def provider_config():
+    if os.getenv('AI_PROVIDER','openrouter') == 'proxy':
+        base=os.getenv('AI_PROXY_BASE_URL','').rstrip('/')
+        model=os.getenv('AI_PROXY_MODEL',''); key=os.getenv('AI_PROXY_API_KEY','')
+        try: interval=float(os.getenv('AI_PROXY_MIN_INTERVAL_SEC',''))
+        except ValueError: interval=0
+        url=urllib.parse.urlsplit(base)
+        if url.scheme!='https' or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError('Proxy requires a valid HTTPS base URL')
+        if os.getenv('AI_PROXY_FREE_CONFIRMED')!='true' or not key or not model or not 0<interval<=120:
+            raise ValueError('Proxy disabled: verify free-only configuration, exact model, key and rate limit')
+        return {'kind':'proxy','base':base if base.endswith('/v1') else base+'/v1','model':model,'key':key,'interval':max(3.1,interval)}
+    if os.getenv('AI_PROVIDER','openrouter')!='openrouter':
+        raise ValueError('Unsupported AI provider')
+    if not OR_KEY or not MODEL.endswith(':free'):
+        raise ValueError('Explicit free OpenRouter model and API key required')
+    return {'kind':'openrouter','base':'https://openrouter.ai/api/v1','model':MODEL,'key':OR_KEY,'interval':3.1}
+def ai_ready():
+    try: provider_config(); return True
+    except ValueError: return False
 def make_ai(uid,token):
-    if not OR_KEY or not MODEL.endswith(':free'): raise ValueError('Explicit free OpenRouter model and API key required; proxy not configured')
-    # Refuse nonzero advertised price and disable paid fallback.
-    models=request('https://openrouter.ai/api/v1/models',{'Authorization':'Bearer '+OR_KEY})['data']; matches=[m for m in models if m.get('id')==MODEL]
-    if not matches or any(float(matches[0]['pricing'].get(k,1))!=0 for k in ('prompt','completion')): raise ValueError('Model is not confirmed free')
+    p=provider_config(); model=p['model']; provider_headers={'Authorization':'Bearer '+p['key']}
+    models=request(p['base']+'/models',provider_headers)['data']
+    matches=[m for m in models if m.get('id')==model]
+    if not matches: raise ValueError('Configured model not found in provider model list')
+    if p['kind']=='openrouter' and any(float(matches[0]['pricing'].get(k,1))!=0 for k in ('prompt','completion')):
+        raise ValueError('Model is not confirmed free')
+    if p['kind']=='proxy' and isinstance(matches[0].get('pricing'),dict):
+        if any(float(matches[0]['pricing'][k])!=0 for k in ('prompt','completion') if k in matches[0]['pricing']):
+            raise ValueError('Proxy advertises nonzero price')
     local=0; last=0.
     def infer(snapshot):
         nonlocal local,last
-        if local>=8: return {'action':'HOLD','called':False,'reason':'per_run_cap','model':MODEL}
+        def hold(reason,called=False): return {'action':'HOLD','called':called,'reason':reason,'model':model,'provider':p['kind']}
+        if local>=8: return hold('per_run_cap')
         day=datetime.datetime.now(datetime.timezone.utc).date().isoformat(); headers={**auth_headers(token),'Prefer':'return=representation'}
         existing=request(SUPA+'/rest/v1/ai_request_reservations?select=slot&day=eq.'+day,headers); used={r['slot'] for r in existing}; slot=next((s for s in range(1,51) if s not in used),None)
-        if slot is None:return {'action':'HOLD','called':False,'reason':'daily_quota','model':MODEL}
+        if slot is None:return hold('daily_quota')
         try: request(SUPA+'/rest/v1/ai_request_reservations',headers,{'owner_id':uid,'day':day,'slot':slot})
-        except urllib.error.HTTPError:return {'action':'HOLD','called':False,'reason':'quota_reservation_failed','model':MODEL}
-        local+=1; time.sleep(max(0,3.1-(time.monotonic()-last))); last=time.monotonic()
+        except urllib.error.HTTPError:return hold('quota_reservation_failed')
+        local+=1; time.sleep(max(0,p['interval']-(time.monotonic()-last))); last=time.monotonic()
         try:
-            r=request('https://openrouter.ai/api/v1/chat/completions',{'Authorization':'Bearer '+OR_KEY},{'model':MODEL,'messages':[{'role':'system','content':'Paper research only. Given a numerical market snapshot, return a single word BUY, SELL, or HOLD. No real trading. HOLD if uncertain.'},{'role':'user','content':json.dumps(snapshot,separators=(',',':'))}], 'max_tokens':80,'temperature':0,'provider':{'allow_fallbacks':False}},timeout=12)
-            usage=r.get('usage') or {}; action=(r['choices'][0]['message']['content'] or '').strip().upper(); cost=usage.get('cost');
-            if cost is None or float(cost)!=0: local=8 # stop if billing cannot be confirmed zero
-            return {'action':action if action in ('BUY','SELL','HOLD') else 'HOLD','called':True,'model':MODEL,'input':usage.get('prompt_tokens',0),'output':usage.get('completion_tokens',0),'cost':cost,'reason':'valid' if action in ('BUY','SELL','HOLD') else 'invalid_output'}
+            payload={'model':model,'messages':[{'role':'system','content':'Paper research only. Given a numerical market snapshot, return a single word BUY, SELL, or HOLD. No real trading. HOLD if uncertain.'},{'role':'user','content':json.dumps(snapshot,separators=(',',':'))}], 'max_tokens':80,'temperature':0}
+            if p['kind']=='openrouter': payload['provider']={'allow_fallbacks':False}
+            r=request(p['base']+'/chat/completions',provider_headers,payload,timeout=12)
+            usage=r.get('usage') or {}; action=(r['choices'][0]['message']['content'] or '').strip().upper(); cost=usage.get('cost')
+            if cost is not None: cost=float(cost)
+            if (cost is not None and cost!=0) or (p['kind']=='openrouter' and cost is None):
+                local=8
+            return {'action':action if action in ('BUY','SELL','HOLD') else 'HOLD','called':True,'model':model,'provider':p['kind'],'input':usage.get('prompt_tokens') or 0,'output':usage.get('completion_tokens') or 0,'cost':cost,'cost_source':'provider_reported' if cost is not None else ('owner_attested_free_unmetered' if p['kind']=='proxy' else 'unknown'),'reason':'valid' if action in ('BUY','SELL','HOLD') else 'invalid_output'}
         except Exception:
-            local=8; return {'action':'HOLD','called':True,'model':MODEL,'reason':'request_failed','cost':None}
+            local=8; return hold('request_failed',True)|{'cost':None}
     return infer
 class Handler(BaseHTTPRequestHandler):
     def send_headers(self,code):
@@ -65,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
     def send(self,code,payload): self.send_headers(code); self.wfile.write(json.dumps(payload,allow_nan=False).encode())
     def do_OPTIONS(self): self.send_headers(204)
     def do_GET(self):
-        if self.path=='/health':self.send(200,{'status':'ok','mode':'paper','auth_configured':bool(SUPA and KEY and OWNER),'ai_configured':bool(OR_KEY and MODEL.endswith(':free'))})
+        if self.path=='/health':self.send(200,{'status':'ok','mode':'paper','auth_configured':bool(SUPA and KEY and OWNER),'ai_configured':ai_ready()})
         else:self.send(404,{'error':'Not found'})
     def do_POST(self):
         if self.path!='/run':return self.send(404,{'error':'Not found'})
