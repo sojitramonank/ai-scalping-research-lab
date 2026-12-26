@@ -1,0 +1,83 @@
+"""Bounded Render web service. Uses signed owner access token and RLS; no admin keys."""
+import datetime, json, os, time, threading, urllib.request, urllib.parse, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from engine import Quote, simulate
+
+SUPA=os.getenv('SUPABASE_URL','').rstrip('/'); KEY=os.getenv('SUPABASE_PUBLISHABLE_KEY',''); OWNER=os.getenv('OWNER_EMAIL','').lower(); ORIGIN=os.getenv('DASHBOARD_ORIGIN',''); LOCK=threading.Lock()
+BASE='https://data-api.binance.vision'; MODEL=os.getenv('OPENROUTER_FREE_MODEL',''); OR_KEY=os.getenv('OPENROUTER_API_KEY','')
+def request(url, headers=None, data=None, timeout=12):
+    req=urllib.request.Request(url, data=json.dumps(data, allow_nan=False).encode() if data is not None else None, headers={'Accept':'application/json',**({'Content-Type':'application/json'} if data is not None else {}),**(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read())
+def auth_headers(token): return {'apikey':KEY,'Authorization':'Bearer '+token}
+def auth(token):
+    if not SUPA or not KEY or not OWNER: raise ValueError('Worker is not configured')
+    if not token: raise PermissionError('Sign in required')
+    try:
+        user=request(SUPA+'/auth/v1/user',auth_headers(token)); rows=request(SUPA+'/rest/v1/lab_owners?select=email',auth_headers(token))
+    except urllib.error.HTTPError: raise PermissionError('Invalid session')
+    if user.get('email','').lower()!=OWNER or not user.get('email_confirmed_at') or not rows: raise PermissionError('Owner access required')
+    return user['id']
+def config(raw):
+    c={'symbol':raw.get('symbol','BTCUSDT'),'mode':raw.get('mode','historical'),'capital':float(raw.get('capital',1000)), 'fee_bps':float(raw.get('fee_bps',10)),'slippage_bps':float(raw.get('slippage_bps',1)),'spread_bps':float(raw.get('spread_bps',2)),'decision_sec':int(raw.get('decision_sec',5)),'max_hold_sec':int(raw.get('max_hold_sec',30)),'execution_delay_ms':int(raw.get('execution_delay_ms',100)),'seed':int(raw.get('seed',42)),'ai':raw.get('ai',False) is True}
+    if c['symbol'] not in ('BTCUSDT','ETHUSDT') or c['mode'] not in ('historical','live') or c['decision_sec'] not in (1,5,15,60): raise ValueError('Unsupported market or interval')
+    if not all(lo<=c[k]<=hi for k,lo,hi in [('capital',100,100000),('fee_bps',0,100),('slippage_bps',0,100),('spread_bps',0,100),('max_hold_sec',5,300),('execution_delay_ms',0,10000),('seed',0,2**31-1)]): raise ValueError('Invalid experiment bounds')
+    return c
+def collect(c):
+    sym=c['symbol']; qs=[]
+    if c['mode']=='historical':
+        payload=request(BASE+'/api/v3/klines?'+urllib.parse.urlencode({'symbol':sym,'interval':'1s','limit':301})); now=int(time.time()*1000); spread=c['spread_bps']/20000
+        for a in payload:
+            ts=int(a[6]); px=float(a[4]);
+            if ts<now: qs.append(Quote(ts,px*(1-spread),px*(1+spread)))
+        return qs[-300:], 'Binance public 1s candle close; estimated spread (not historical quotes)'
+    for i in range(12):
+        if i: time.sleep(2)
+        a=request(BASE+'/api/v3/ticker/bookTicker?symbol='+sym); qs.append(Quote(int(time.time()*1000),float(a['bidPrice']),float(a['askPrice'])))
+    return qs,'Binance top-of-book REST snapshots; captured then replayed (not continuous forward trading)'
+def make_ai(uid,token):
+    if not OR_KEY or not MODEL.endswith(':free'): raise ValueError('Explicit free OpenRouter model and API key required; proxy not configured')
+    # Refuse nonzero advertised price and disable paid fallback.
+    models=request('https://openrouter.ai/api/v1/models',{'Authorization':'Bearer '+OR_KEY})['data']; matches=[m for m in models if m.get('id')==MODEL]
+    if not matches or any(float(matches[0]['pricing'].get(k,1))!=0 for k in ('prompt','completion')): raise ValueError('Model is not confirmed free')
+    local=0; last=0.
+    def infer(snapshot):
+        nonlocal local,last
+        if local>=8: return {'action':'HOLD','called':False,'reason':'per_run_cap','model':MODEL}
+        day=datetime.datetime.now(datetime.timezone.utc).date().isoformat(); headers={**auth_headers(token),'Prefer':'return=representation'}
+        existing=request(SUPA+'/rest/v1/ai_request_reservations?select=slot&day=eq.'+day,headers); used={r['slot'] for r in existing}; slot=next((s for s in range(1,51) if s not in used),None)
+        if slot is None:return {'action':'HOLD','called':False,'reason':'daily_quota','model':MODEL}
+        try: request(SUPA+'/rest/v1/ai_request_reservations',headers,{'owner_id':uid,'day':day,'slot':slot})
+        except urllib.error.HTTPError:return {'action':'HOLD','called':False,'reason':'quota_reservation_failed','model':MODEL}
+        local+=1; time.sleep(max(0,3.1-(time.monotonic()-last))); last=time.monotonic()
+        try:
+            r=request('https://openrouter.ai/api/v1/chat/completions',{'Authorization':'Bearer '+OR_KEY},{'model':MODEL,'messages':[{'role':'system','content':'Paper research only. Given a numerical market snapshot, return a single word BUY, SELL, or HOLD. No real trading. HOLD if uncertain.'},{'role':'user','content':json.dumps(snapshot,separators=(',',':'))}], 'max_tokens':80,'temperature':0,'provider':{'allow_fallbacks':False}},timeout=12)
+            usage=r.get('usage') or {}; action=(r['choices'][0]['message']['content'] or '').strip().upper(); cost=usage.get('cost');
+            if cost is None or float(cost)!=0: local=8 # stop if billing cannot be confirmed zero
+            return {'action':action if action in ('BUY','SELL','HOLD') else 'HOLD','called':True,'model':MODEL,'input':usage.get('prompt_tokens',0),'output':usage.get('completion_tokens',0),'cost':cost,'reason':'valid' if action in ('BUY','SELL','HOLD') else 'invalid_output'}
+        except Exception:
+            local=8; return {'action':'HOLD','called':True,'model':MODEL,'reason':'request_failed','cost':None}
+    return infer
+class Handler(BaseHTTPRequestHandler):
+    def headers(self,code):
+        self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Vary','Origin');
+        if ORIGIN and self.headers.get('Origin')==ORIGIN: self.send_header('Access-Control-Allow-Origin',ORIGIN)
+        self.send_header('Access-Control-Allow-Headers','authorization,content-type'); self.send_header('Access-Control-Allow-Methods','POST,GET,OPTIONS'); self.end_headers()
+    def send(self,code,payload): self.headers(code); self.wfile.write(json.dumps(payload,allow_nan=False).encode())
+    def do_OPTIONS(self): self.headers(204)
+    def do_GET(self):
+        if self.path=='/health':self.send(200,{'status':'ok','mode':'paper','auth_configured':bool(SUPA and KEY and OWNER),'ai_configured':bool(OR_KEY and MODEL.endswith(':free'))})
+        else:self.send(404,{'error':'Not found'})
+    def do_POST(self):
+        if self.path!='/run':return self.send(404,{'error':'Not found'})
+        if not LOCK.acquire(blocking=False):return self.send(409,{'error':'An experiment is running; retry later'})
+        try:
+            token=self.headers.get('Authorization','').removeprefix('Bearer '); uid=auth(token); size=int(self.headers.get('Content-Length','0'))
+            if not 0<size<16000: raise ValueError('Invalid request size')
+            c=config(json.loads(self.rfile.read(size))); infer=make_ai(uid,token) if c['ai'] else None; qs,source=collect(c); result=simulate(qs,c,infer); result['source']=source; result['engine_version']='pilot-0.1'; result['note']='Paper simulation, not investment results. No real orders. Live capture is replayed.'
+            rows=request(SUPA+'/rest/v1/experiment_runs',{**auth_headers(token),'Prefer':'return=representation'},{'owner_id':uid,'mode':c['mode'],'symbol':c['symbol'],'config':c,'result':result,'status':'complete'}); self.send(200,rows[0])
+        except PermissionError as e:self.send(403,{'error':str(e)})
+        except (ValueError,TypeError,KeyError,json.JSONDecodeError) as e:self.send(400,{'error':str(e)})
+        except Exception as e:self.send(502,{'error':'Upstream market or database request failed; no synthetic data substituted','type':type(e).__name__})
+        finally:LOCK.release()
+    def log_message(self,format,*args): print(format%args,flush=True)
+if __name__=='__main__':ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
