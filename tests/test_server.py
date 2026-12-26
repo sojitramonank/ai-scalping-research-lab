@@ -1,6 +1,7 @@
 import sys, pathlib, threading, urllib.request, urllib.error, json, unittest
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'worker'))
 import server
+from unittest.mock import patch
 class HttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -19,3 +20,10 @@ class HttpTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(urllib.request.Request(self.base+'/run',data=b'{}',method='POST'))
         self.assertIn(e.exception.code,(400,403))
+    def test_error_stage_without_sensitive_data(self):
+        with patch.object(server,'auth',return_value='test-owner'),patch.object(server,'collect',side_effect=urllib.error.HTTPError('https://example.invalid/private?secret=test',451,'unavailable',{},None)):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(self.base+'/run',data=b'{}',method='POST'))
+            with e.exception as response: result=json.load(response)
+            self.assertEqual(result['stage'],'market_data');self.assertEqual(result['upstream_status'],451)
+            self.assertNotIn('secret',json.dumps(result))

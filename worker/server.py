@@ -100,14 +100,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path!='/run':return self.send(404,{'error':'Not found'})
         if not LOCK.acquire(blocking=False):return self.send(409,{'error':'An experiment is running; retry later'})
+        stage='authentication'
         try:
-            token=self.headers.get('Authorization','').removeprefix('Bearer '); uid=auth(token); size=int(self.headers.get('Content-Length','0'))
+            token=self.headers.get('Authorization','').removeprefix('Bearer '); uid=auth(token); stage='configuration'; size=int(self.headers.get('Content-Length','0'))
             if not 0<size<16000: raise ValueError('Invalid request size')
-            c=config(json.loads(self.rfile.read(size))); infer=make_ai(uid,token) if c['ai'] else None; qs,source=collect(c); result=simulate(qs,c,infer); result['source']=source; result['engine_version']='pilot-0.1'; result['note']='Paper simulation, not investment results. No real orders. Live capture is replayed.'
+            c=config(json.loads(self.rfile.read(size))); stage='provider_discovery'; infer=make_ai(uid,token) if c['ai'] else None
+            stage='market_data'; qs,source=collect(c); stage='simulation'; result=simulate(qs,c,infer); result['source']=source; result['engine_version']='pilot-0.1'; result['note']='Paper simulation, not investment results. No real orders. Live capture is replayed.'
+            stage='database_persistence'
             rows=request(SUPA+'/rest/v1/experiment_runs',{**auth_headers(token),'Prefer':'return=representation'},{'owner_id':uid,'mode':c['mode'],'symbol':c['symbol'],'config':c,'result':result,'status':'complete'}); self.send(200,rows[0])
         except PermissionError as e:self.send(403,{'error':str(e)})
         except (ValueError,TypeError,KeyError,json.JSONDecodeError) as e:self.send(400,{'error':str(e)})
-        except Exception as e:self.send(502,{'error':'Upstream market or database request failed; no synthetic data substituted','type':type(e).__name__})
+        except Exception as e:
+            info={'stage':stage,'type':type(e).__name__}
+            if isinstance(e,urllib.error.HTTPError):info['upstream_status']=e.code
+            print('Experiment upstream failure: '+json.dumps(info),flush=True)
+            self.send(502,{'error':'Experiment failed at '+stage+' ('+info['type']+(', HTTP '+str(info['upstream_status']) if 'upstream_status' in info else '')+'); no synthetic data substituted',**info})
         finally:LOCK.release()
     def log_message(self,format,*args): print(format%args,flush=True)
 if __name__=='__main__':ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
