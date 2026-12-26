@@ -22,7 +22,35 @@ def config(raw):
     if c['symbol'] not in ('BTCUSDT','ETHUSDT') or c['mode'] not in ('historical','live') or c['decision_sec'] not in (1,5,15,60): raise ValueError('Unsupported market or interval')
     if not all(lo<=c[k]<=hi for k,lo,hi in [('capital',100,100000),('fee_bps',0,100),('slippage_bps',0,100),('spread_bps',0,100),('max_hold_sec',5,300),('execution_delay_ms',0,10000),('seed',0,2**31-1)]): raise ValueError('Invalid experiment bounds')
     return c
+def collect_kraken(c):
+    # Independent public exchange dataset, not a retry of the blocked Binance source.
+    pair={'BTCUSDT':'XBTUSDT','ETHUSDT':'ETHUSDT'}[c['symbol']]
+    def public(endpoint,**params):
+        r=request('https://api.kraken.com/0/public/'+endpoint+'?'+urllib.parse.urlencode({'pair':pair,**params}))
+        if r.get('error'): raise ValueError('Kraken market-data request rejected')
+        result=r.get('result') or {}
+        return next((v for k,v in result.items() if k!='last'),None)
+    if c['mode']=='historical':
+        # Last observed trade of each completed second; never fill missing seconds.
+        raw=public('Trades',count=1000); now=int(time.time()); bins={}
+        for a in sorted(raw or [],key=lambda x:float(x[2])):
+            second=int(float(a[2]))
+            if second<now: bins[second]=float(a[0])
+        spread=c['spread_bps']/20000
+        qs=[Quote(ts*1000+999,px*(1-spread),px*(1+spread)) for ts,px in sorted(bins.items())][-300:]
+        if len(qs)<12: raise ValueError('Kraken returned fewer than 12 distinct observed seconds')
+        return qs,'Kraken public trades; last trade per observed second (irregular gaps; estimated spread, not exchange candles)'
+    qs=[]
+    for i in range(12):
+        if i: time.sleep(2)
+        a=public('Ticker')
+        if not a:raise ValueError('Kraken ticker response empty')
+        qs.append(Quote(int(time.time()*1000),float(a['b'][0]),float(a['a'][0])))
+    return qs,'Kraken top-of-book REST snapshots; captured then replayed (not continuous forward trading)'
 def collect(c):
+    provider=os.getenv('MARKET_DATA_PROVIDER','binance')
+    if provider=='kraken':return collect_kraken(c)
+    if provider!='binance':raise ValueError('Unsupported market data provider')
     sym=c['symbol']; qs=[]
     if c['mode']=='historical':
         payload=request(BASE+'/api/v3/klines?'+urllib.parse.urlencode({'symbol':sym,'interval':'1s','limit':301})); now=int(time.time()*1000); spread=c['spread_bps']/20000
