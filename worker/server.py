@@ -1,5 +1,5 @@
 """Bounded Render web service. Uses signed owner access token and RLS; no admin keys."""
-import datetime, json, os, time, threading, urllib.request, urllib.parse, urllib.error
+import datetime, json, os, time, threading, urllib.request, urllib.parse, urllib.error, hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from engine import Quote, simulate
 
@@ -115,6 +115,32 @@ def make_ai(uid,token):
         except Exception:
             local=8; return hold('request_failed',True)|{'cost':None}
     return infer
+def forward_quote():
+    r=request('https://api.kraken.com/0/public/Ticker?pair=XBTUSDT',timeout=4)
+    if r.get('error'): raise ValueError('Kraken ticker rejected')
+    a=next(iter(r['result'].values()))
+    return Quote(int(time.time()*1000),float(a['b'][0]),float(a['a'][0]))
+
+def forward_infer(snapshot):
+    started=time.monotonic();called=False; model='unknown'
+    try:
+        p=provider_config();model=p['model'];headers={'Authorization':'Bearer '+p['key']}
+        matches=[m for m in request(p['base']+'/models',headers,timeout=4)['data'] if m.get('id')==model]
+        if not matches: raise ValueError('Model unavailable')
+        pricing=matches[0].get('pricing') or {}
+        if (p['kind']=='openrouter' and any(float(pricing.get(k,1))!=0 for k in ('prompt','completion'))) or any(float(pricing[k])!=0 for k in ('prompt','completion') if k in pricing):
+            return {'called':False,'action':'HOLD','reason':'nonzero_price','block':True,'model':model}
+        payload={'model':model,'messages':[{'role':'system','content':'Paper research only. Return a single word BUY, SELL or HOLD based on the numerical snapshot. HOLD if uncertain.'},{'role':'user','content':json.dumps(snapshot,separators=(',',':'))}],'max_tokens':80,'temperature':0}
+        if p['kind']=='openrouter':payload['provider']={'allow_fallbacks':False}
+        called=True
+        r=request(p['base']+'/chat/completions',headers,payload,timeout=10)
+        usage=r.get('usage') or {}; cost=usage.get('cost');cost=float(cost) if cost is not None else None
+        action=(r['choices'][0]['message']['content'] or '').strip().upper();valid=action in ('BUY','SELL','HOLD')
+        block=(cost is not None and cost!=0) or (p['kind']=='openrouter' and cost is None)
+        return {'called':True,'action':action if valid and not block else 'HOLD','reason':'billing_block' if block else ('valid' if valid else 'invalid_output'),'block':block,'model':model,'input':int(usage.get('prompt_tokens') or 0),'output':int(usage.get('completion_tokens') or 0),'cost':cost,'completed_ms':int(time.time()*1000),'latency_ms':round((time.monotonic()-started)*1000)}
+    except Exception as e:
+        return {'called':called,'action':'HOLD','reason':'request_failed','model':model,'error_type':type(e).__name__,'upstream_status':e.code if isinstance(e,urllib.error.HTTPError) else None,'cost':None,'completed_ms':int(time.time()*1000),'latency_ms':round((time.monotonic()-started)*1000)}
+
 class Handler(BaseHTTPRequestHandler):
     def send_headers(self,code):
         self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Vary','Origin');
@@ -126,6 +152,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=='/health':self.send(200,{'status':'ok','mode':'paper','auth_configured':bool(SUPA and KEY and OWNER),'ai_configured':ai_ready()})
         else:self.send(404,{'error':'Not found'})
     def do_POST(self):
+        if self.path=='/forward-tick':
+            secret=os.getenv('FORWARD_SCHEDULER_SECRET','')
+            if not secret or not hmac.compare_digest(self.headers.get('Authorization',''),'Bearer '+secret):return self.send(403,{'error':'Forbidden'})
+            if not LOCK.acquire(blocking=False):return self.send(409,{'error':'Busy'})
+            try:
+                from forward import batch
+                size=int(self.headers.get('Content-Length','0'))
+                if not 0<size<100000:raise ValueError('Invalid size')
+                raw=json.loads(self.rfile.read(size))
+                deadline=int(raw['deadline_ms']); now=int(time.time()*1000)
+                if not now<deadline<=now+65000:return self.send(409,{'error':'Expired or invalid batch'})
+                result=batch(raw.get('state') or {},forward_quote,forward_infer,raw.get('allow_ai') is True,deadline,raw.get('final') is True)
+                return self.send(200,{'batch_id':raw['batch_id'],**result})
+            except Exception as e:
+                print('Forward batch failed: '+type(e).__name__,flush=True);return self.send(502,{'error':'Forward batch failed'})
+            finally:LOCK.release()
         if self.path!='/run':return self.send(404,{'error':'Not found'})
         if not LOCK.acquire(blocking=False):return self.send(409,{'error':'An experiment is running; retry later'})
         stage='authentication'
