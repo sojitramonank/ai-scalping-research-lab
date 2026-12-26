@@ -58,12 +58,12 @@ def make_ai(uid,token):
             local=8; return {'action':'HOLD','called':True,'model':MODEL,'reason':'request_failed','cost':None}
     return infer
 class Handler(BaseHTTPRequestHandler):
-    def headers(self,code):
+    def send_headers(self,code):
         self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('Vary','Origin');
         if ORIGIN and self.headers.get('Origin')==ORIGIN: self.send_header('Access-Control-Allow-Origin',ORIGIN)
         self.send_header('Access-Control-Allow-Headers','authorization,content-type'); self.send_header('Access-Control-Allow-Methods','POST,GET,OPTIONS'); self.end_headers()
-    def send(self,code,payload): self.headers(code); self.wfile.write(json.dumps(payload,allow_nan=False).encode())
-    def do_OPTIONS(self): self.headers(204)
+    def send(self,code,payload): self.send_headers(code); self.wfile.write(json.dumps(payload,allow_nan=False).encode())
+    def do_OPTIONS(self): self.send_headers(204)
     def do_GET(self):
         if self.path=='/health':self.send(200,{'status':'ok','mode':'paper','auth_configured':bool(SUPA and KEY and OWNER),'ai_configured':bool(OR_KEY and MODEL.endswith(':free'))})
         else:self.send(404,{'error':'Not found'})
